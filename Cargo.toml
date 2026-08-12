@@ -1,0 +1,13 @@
+[package]
+name = "venus_monitor"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.104"
+chrono = "0.4.45"
+eframe = "0.36"
+egui = "0.36"
+egui_plot = "0.37.0"
+hdf5-metno = "0.14.0"
+rfd = { version = "0.17", default-features = false, features = ["gtk3"] }
