@@ -13,8 +13,23 @@ files, with export of the histogrammed data to CSV. Port of the
 - Displays two plots for all loaded files at once:
   - Counts vs TOF (µs), log-y by default
   - Counts vs wavelength λ (Å), with `λ = 0.3954 × TOF(µs) / distance(cm)`
+- Reads the proton charge of the run (total, shown in the loaded-files list,
+  and per pulse) and offers the count-rate normalization of Matt Frost's
+  `banktools.py` (ORNL-NTD): with **Normalize (banktools)** checked, events
+  from pulses with zero proton charge are dropped and the plots show
+  - TOF plot: instantaneous count rate in counts/(s·pulse)
+    (`instantCountrate`)
+  - λ plot: normalized spectral count rate in counts/(MW·s·Å), assuming
+    59.9 pulses/s at 1.4 MW (`spectrumCountRate`; this app uses its own
+    λ = 0.3954 factor rather than banktools' 3.956)
 - Exports one CSV per file: `tof (µs), lambda (Å), counts` with the settings
-  recorded in `#` header lines.
+  recorded in `#` header lines. When the file has proton-charge data the CSV
+  also gets `rate (counts/s/pulse)` and `spectral (counts/MW/s/Å)` columns
+  plus the total proton charge and good-pulse count in the header.
+
+The ORNL Neutron Imaging logo (`assets/imaging_logo.png`, a resized copy of
+`/SNS/VENUS/shared/software/logos/ImagingLogo.png`) is embedded in the binary
+and used as the window icon and panel header.
 
 ## Usage
 
@@ -32,6 +47,11 @@ Inside the GUI:
   that matches no VENUS IPTS is flagged "not found".
 - **Theme**: the sun/moon button at the top right switches between dark and
   light mode.
+- **Recent NeXus files…**: dropdown listing the last 15 NeXus files opened
+  (any way: dialog, run number, command line) — click one to reload it.
+  The list is persisted in `~/.config/venus_monitor/recent_files.txt`;
+  files that no longer exist are dropped, and already-loaded ones are greyed
+  out. `Clear recent list` empties it.
 - **Run(s)**: type one or more run numbers (`23600, 23610-23612`) and press
   Load — each run is located automatically across all VENUS IPTS folders and
   loaded; the IPTS where it was found is shown in the message log and next to

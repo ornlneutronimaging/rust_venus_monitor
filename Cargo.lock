@@ -3621,6 +3621,7 @@ dependencies = [
  "egui",
  "egui_plot",
  "hdf5-metno",
+ "image",
  "rfd",
 ]
 

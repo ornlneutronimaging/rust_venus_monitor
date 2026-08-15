@@ -15,7 +15,64 @@ const LAMBDA_FACTOR: f64 = 0.3954;
 
 const SNS_FRAME_US: f64 = 16_666.0; // one 60 Hz accelerator frame
 
+// Constants used by the banktools.py (Matt Frost, ORNL-NTD) spectral
+// count-rate normalization: 59.9 pulses/s at 1.4 MW beam power.
+const BANKTOOLS_PULSES_PER_S: f64 = 59.9;
+const BANKTOOLS_BEAM_MW: f64 = 1.4;
+
 const VENUS_ROOT: &str = "/SNS/VENUS";
+
+/// ORNL Neutron Imaging team logo (resized copy of
+/// /SNS/VENUS/shared/software/logos/ImagingLogo.png), embedded in the binary.
+const LOGO_PNG: &[u8] = include_bytes!("../assets/imaging_logo.png");
+
+fn decode_logo() -> Option<image::RgbaImage> {
+    image::load_from_memory(LOGO_PNG)
+        .ok()
+        .map(|img| img.into_rgba8())
+}
+
+const MAX_RECENT: usize = 15;
+
+fn recent_files_path() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|home| {
+        PathBuf::from(home)
+            .join(".config")
+            .join("venus_monitor")
+            .join("recent_files.txt")
+    })
+}
+
+/// Recently used NeXus files, most recent first; missing files are dropped.
+fn load_recent_files() -> Vec<PathBuf> {
+    recent_files_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|text| {
+            text.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(PathBuf::from)
+                .filter(|p| p.is_file())
+                .take(MAX_RECENT)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn save_recent_files(recent: &[PathBuf]) {
+    let Some(path) = recent_files_path() else {
+        return;
+    };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let text: String = recent
+        .iter()
+        .filter_map(|p| p.to_str())
+        .map(|s| format!("{s}\n"))
+        .collect();
+    let _ = std::fs::write(path, text);
+}
 
 /// All IPTS numbers found under /SNS/VENUS, newest (highest) first.
 fn scan_ipts_list() -> Vec<u32> {
@@ -116,10 +173,19 @@ fn main() -> eframe::Result {
 
     let files: Vec<PathBuf> = args.iter().map(PathBuf::from).collect();
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1250.0, 850.0])
+        .with_title("VENUS Monitor");
+    if let Some(logo) = decode_logo() {
+        let (width, height) = logo.dimensions();
+        viewport = viewport.with_icon(egui::IconData {
+            rgba: logo.into_raw(),
+            width,
+            height,
+        });
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1250.0, 850.0])
-            .with_title("VENUS Monitor"),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
@@ -176,7 +242,7 @@ fn headless_export(args: &[String]) -> Result<()> {
 
     for path in &files {
         let data = nexus::load_monitor(path)?;
-        let series = histogram(&data.event_time_offset_us, &settings);
+        let series = histogram(&data, &settings);
         let loaded = LoadedFile { data, series };
         let out = export_csv(&output_dir, &loaded, &settings)?;
         println!(
@@ -197,6 +263,9 @@ struct Settings {
     monitor_offset_us: f64,
     max_tof_us: f64,
     log_y: bool,
+    /// banktools.py count-rate normalization (drop zero-charge pulses,
+    /// counts/(s·pulse) vs TOF and counts/(MW·s·Å) vs lambda).
+    normalize: bool,
 }
 
 impl Default for Settings {
@@ -207,6 +276,7 @@ impl Default for Settings {
             monitor_offset_us: 0.0,
             max_tof_us: 3.0 * SNS_FRAME_US,
             log_y: true,
+            normalize: false,
         }
     }
 }
@@ -218,6 +288,13 @@ struct Series {
     tof_us: Vec<f64>,
     lambda_angstroms: Vec<f64>,
     counts: Vec<f64>,
+    /// Instantaneous count rate in counts/(s·pulse), banktools instantCountrate.
+    /// None if the file has no per-pulse proton charge / event_index data.
+    rate: Option<Vec<f64>>,
+    /// Normalized spectral count rate in counts/(MW·s·Å), banktools spectrumCountRate.
+    spectral: Option<Vec<f64>>,
+    /// Number of pulses with proton charge > 0 used for the normalization.
+    good_pulses: Option<usize>,
 }
 
 struct LoadedFile {
@@ -236,6 +313,9 @@ struct App {
     /// IPTS number typed or picked by the user; empty = any.
     ipts_input: String,
     run_input: String,
+    /// Recently used NeXus files, most recent first (persisted on disk).
+    recent: Vec<PathBuf>,
+    logo: Option<egui::TextureHandle>,
 }
 
 impl App {
@@ -249,6 +329,8 @@ impl App {
             ipts_list: scan_ipts_list(),
             ipts_input: String::new(),
             run_input: String::new(),
+            recent: load_recent_files(),
+            logo: None,
         };
         for p in paths {
             // A bare number on the command line is a run number, not a path.
@@ -304,6 +386,10 @@ impl App {
                     series: Series::default(),
                 });
                 self.computed_with = None;
+                self.recent.retain(|p| p != path);
+                self.recent.insert(0, path.to_path_buf());
+                self.recent.truncate(MAX_RECENT);
+                save_recent_files(&self.recent);
             }
             Err(e) => self.messages.push(format!("Error: {e:#}")),
         }
@@ -314,7 +400,7 @@ impl App {
             return;
         }
         for file in &mut self.files {
-            file.series = histogram(&file.data.event_time_offset_us, &self.settings);
+            file.series = histogram(&file.data, &self.settings);
         }
         self.computed_with = Some(self.settings.clone());
     }
@@ -355,17 +441,22 @@ impl App {
     }
 }
 
-fn histogram(events_us: &[f32], settings: &Settings) -> Series {
+fn histogram(data: &MonitorData, settings: &Settings) -> Series {
+    let events_us = &data.event_time_offset_us;
     let bin = settings.bin_size_us.max(0.001);
     let n_bins = (settings.max_tof_us / bin).floor() as usize;
+
+    let bin_index = |e: f32| {
+        let e = e as f64;
+        (e >= 0.0)
+            .then(|| (e / bin) as usize)
+            .filter(|&idx| idx < n_bins)
+    };
+
     let mut counts = vec![0.0_f64; n_bins];
     for &e in events_us {
-        let e = e as f64;
-        if e >= 0.0 {
-            let idx = (e / bin) as usize;
-            if idx < n_bins {
-                counts[idx] += 1.0;
-            }
+        if let Some(idx) = bin_index(e) {
+            counts[idx] += 1.0;
         }
     }
     let distance_cm = settings.distance_source_monitor_m * 100.0;
@@ -376,10 +467,52 @@ fn histogram(events_us: &[f32], settings: &Settings) -> Series {
         .iter()
         .map(|&t| LAMBDA_FACTOR * t / distance_cm)
         .collect();
+
+    // banktools.py normalization: histogram only the events of pulses with
+    // proton charge > 0, then scale to counts/(s·pulse) (instantCountrate)
+    // and counts/(MW·s·Å) (spectrumCountRate).
+    let mut rate = None;
+    let mut spectral = None;
+    let mut good_pulses = None;
+    let n_pulses = data.pulse_charge_c.len().min(data.event_index.len());
+    if n_pulses > 0 {
+        let mut filtered = vec![0.0_f64; n_bins];
+        let mut n_good = 0_usize;
+        for i in 0..n_pulses {
+            if data.pulse_charge_c[i] <= 0.0 {
+                continue;
+            }
+            n_good += 1;
+            let start = (data.event_index[i] as usize).min(events_us.len());
+            let end = if i + 1 < n_pulses {
+                (data.event_index[i + 1] as usize).min(events_us.len())
+            } else {
+                events_us.len()
+            };
+            for &e in &events_us[start..end] {
+                if let Some(idx) = bin_index(e) {
+                    filtered[idx] += 1.0;
+                }
+            }
+        }
+        if n_good > 0 {
+            let per_s_pulse = 1.0 / (bin * 1e-6 * n_good as f64);
+            let d_lambda = bin * LAMBDA_FACTOR / distance_cm;
+            let per_mw_s_angstrom =
+                BANKTOOLS_PULSES_PER_S / BANKTOOLS_BEAM_MW / (d_lambda * n_good as f64);
+            rate = Some(filtered.iter().map(|&c| c * per_s_pulse).collect());
+            spectral = Some(filtered.iter().map(|&c| c * per_mw_s_angstrom).collect());
+            good_pulses = Some(n_good);
+        }
+    }
+
     Series {
         tof_us,
         lambda_angstroms,
         counts,
+        rate,
+        spectral,
+        good_pulses,
     }
 }
 
@@ -393,8 +526,17 @@ fn export_csv(folder: &Path, file: &LoadedFile, settings: &Settings) -> Result<P
     let time_stamp = chrono::Local::now().format("%Y-%m-%d_%Hh%Mm%Ss");
     let out_path = folder.join(format!("{base}_monitor_data_{time_stamp}.csv"));
 
+    let normalized = file.series.rate.as_deref().zip(file.series.spectral.as_deref());
+
     let mut out = String::new();
-    out.push_str("# tof (us), lambda (Angstroms), Counts\n");
+    if normalized.is_some() {
+        out.push_str(
+            "# tof (us), lambda (Angstroms), Counts, \
+             rate (counts/s/pulse), spectral (counts/MW/s/Angstrom)\n",
+        );
+    } else {
+        out.push_str("# tof (us), lambda (Angstroms), Counts\n");
+    }
     out.push_str(&format!("# nexus: {}\n", file.data.file_name));
     out.push_str(&format!("# monitor group: {}\n", file.data.monitor_group));
     out.push_str(&format!(
@@ -407,49 +549,78 @@ fn export_csv(folder: &Path, file: &LoadedFile, settings: &Settings) -> Result<P
         settings.monitor_offset_us
     ));
     out.push_str(&format!("# total counts: {}\n", file.data.total_counts));
-    for ((t, l), c) in file
+    if let Some(pcharge) = file.data.total_pcharge_c {
+        out.push_str(&format!("# total proton charge (C): {pcharge}\n"));
+    }
+    if let Some(n_good) = file.series.good_pulses {
+        out.push_str(&format!("# pulses with proton charge > 0: {n_good}\n"));
+    }
+    for (i, ((t, l), c)) in file
         .series
         .tof_us
         .iter()
         .zip(&file.series.lambda_angstroms)
         .zip(&file.series.counts)
+        .enumerate()
     {
-        out.push_str(&format!("{t},{l:.6},{c:.0}\n"));
+        match normalized {
+            Some((rate, spectral)) => out.push_str(&format!(
+                "{t},{l:.6},{c:.0},{:.6},{:.6}\n",
+                rate[i], spectral[i]
+            )),
+            None => out.push_str(&format!("{t},{l:.6},{c:.0}\n")),
+        }
     }
     std::fs::write(&out_path, out)?;
     Ok(out_path)
 }
 
-/// y value shown on a log plot: log10(counts), zeros clamped to 0.5 counts.
-fn log_display(c: f64) -> f64 {
-    c.max(0.5).log10()
+/// y value shown on a log plot: log10(y), zeros clamped to `floor`.
+fn log_display(y: f64, floor: f64) -> f64 {
+    y.max(floor).log10()
 }
 
 fn format_log_tick(value: f64) -> String {
     let v = 10f64.powf(value);
     if v >= 1.0 {
         format!("{v:.0}")
-    } else {
+    } else if v >= 0.01 {
         format!("{v:.2}")
+    } else {
+        format!("{v:.0e}")
     }
 }
 
-/// Draw one counts-vs-x plot for all files, with an optional log counts axis.
-fn counts_plot<'a>(
+/// Draw one y-vs-x plot for all files, with an optional log y axis.
+fn counts_plot(
     id: &str,
     x_label: &str,
+    y_label: &str,
     height: f32,
     log_y: bool,
     ui: &mut egui::Ui,
-    series: impl Iterator<Item = (&'a String, &'a Vec<f64>, &'a Vec<f64>)>,
+    series: &[(&String, &Vec<f64>, &Vec<f64>)],
 ) {
+    // Log-plot substitute for zero: half the smallest positive value plotted.
+    let floor = series
+        .iter()
+        .flat_map(|(_, _, ys)| ys.iter())
+        .filter(|&&y| y > 0.0)
+        .fold(f64::INFINITY, |a, &b| a.min(b))
+        .min(1.0)
+        / 2.0;
     let mut plot = Plot::new(id)
         .legend(Legend::default())
         .height(height)
         .x_axis_label(x_label)
-        .y_axis_label(if log_y { "Counts (log)" } else { "Counts" });
+        .y_axis_label(if log_y {
+            format!("{y_label} (log)")
+        } else {
+            y_label.to_owned()
+        });
     if log_y {
         let x_label = x_label.to_owned();
+        let y_label = y_label.to_owned();
         plot = plot
             .y_grid_spacer(log_grid_spacer(10))
             .y_axis_formatter(|mark, _range| format_log_tick(mark.value))
@@ -462,8 +633,8 @@ fn counts_plot<'a>(
                     } => (*plot_name, position),
                     HoverPosition::Elsewhere { position } => ("", position),
                 };
-                let counts = 10f64.powf(point.y);
-                let line = format!("{x_label} = {:.4}\ncounts = {:.1}", point.x, counts);
+                let y = 10f64.powf(point.y);
+                let line = format!("{x_label} = {:.4}\n{y_label} = {y:.4}", point.x);
                 Some(if name.is_empty() {
                     line
                 } else {
@@ -472,13 +643,13 @@ fn counts_plot<'a>(
             });
     }
     plot.show(ui, |plot_ui| {
-        for (name, xs, counts) in series {
+        for (name, xs, ys) in series {
             let points: PlotPoints = xs
                 .iter()
-                .zip(counts)
-                .map(|(&x, &c)| [x, if log_y { log_display(c) } else { c }])
+                .zip(ys.iter())
+                .map(|(&x, &y)| [x, if log_y { log_display(y, floor) } else { y }])
                 .collect();
-            plot_ui.line(Line::new(name, points));
+            plot_ui.line(Line::new(*name, points));
         }
     });
 }
@@ -491,7 +662,27 @@ impl eframe::App for App {
             .default_size(330.0)
             .show(ui, |ui| {
                 ui.add_space(4.0);
+                let logo = self
+                    .logo
+                    .get_or_insert_with(|| {
+                        let img = decode_logo().map_or_else(
+                            || egui::ColorImage::example(),
+                            |img| {
+                                let (w, h) = img.dimensions();
+                                egui::ColorImage::from_rgba_unmultiplied(
+                                    [w as usize, h as usize],
+                                    img.as_raw(),
+                                )
+                            },
+                        );
+                        ui.ctx().load_texture("imaging_logo", img, Default::default())
+                    })
+                    .clone();
                 ui.horizontal(|ui| {
+                    ui.add(
+                        egui::Image::new(&logo).fit_to_exact_size(egui::vec2(42.0, 42.0)),
+                    )
+                    .on_hover_text("ORNL Neutron Imaging");
                     ui.heading("VENUS Monitor");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         egui::global_theme_preference_switch(ui);
@@ -546,6 +737,49 @@ impl eframe::App for App {
                 ui.add_space(4.0);
                 if ui.button("📂 Open NeXus file(s)…").clicked() {
                     self.open_files_dialog();
+                }
+
+                if !self.recent.is_empty() {
+                    ui.add_space(4.0);
+                    let mut picked: Option<PathBuf> = None;
+                    let mut clear_recent = false;
+                    egui::ComboBox::from_id_salt("recent_combo")
+                        .selected_text("🕘 Recent NeXus files…")
+                        .width(220.0)
+                        .show_ui(ui, |ui| {
+                            for path in &self.recent {
+                                let name = path
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("?");
+                                let label = match ipts_of_path(path) {
+                                    Some(ipts) => format!("{name}  ({ipts})"),
+                                    None => name.to_owned(),
+                                };
+                                let already = self.files.iter().any(|f| f.data.path == *path);
+                                if ui
+                                    .add_enabled(
+                                        !already,
+                                        egui::Button::selectable(already, label),
+                                    )
+                                    .on_hover_text(path.display().to_string())
+                                    .clicked()
+                                {
+                                    picked = Some(path.clone());
+                                }
+                            }
+                            ui.separator();
+                            if ui.selectable_label(false, "Clear recent list").clicked() {
+                                clear_recent = true;
+                            }
+                        });
+                    if let Some(path) = picked {
+                        self.load_file(&path);
+                    }
+                    if clear_recent {
+                        self.recent.clear();
+                        save_recent_files(&self.recent);
+                    }
                 }
 
                 ui.add_space(4.0);
@@ -609,7 +843,30 @@ impl eframe::App for App {
                         ui.label("Log counts axis");
                         ui.checkbox(&mut self.settings.log_y, "");
                         ui.end_row();
+
+                        ui.label("Normalize (banktools)").on_hover_text(
+                            "Count-rate normalization after Matt Frost's banktools.py:\n\
+                             events from pulses with zero proton charge are dropped;\n\
+                             TOF plot shows counts/(s·pulse), lambda plot shows\n\
+                             counts/(MW·s·Å) assuming 59.9 pulses/s at 1.4 MW.",
+                        );
+                        ui.checkbox(&mut self.settings.normalize, "");
+                        ui.end_row();
                     });
+                if self.settings.normalize {
+                    for file in &self.files {
+                        if file.series.good_pulses.is_none() {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{}: no proton charge data, showing raw counts",
+                                    file.data.file_name
+                                ))
+                                .color(ui.visuals().warn_fg_color)
+                                .small(),
+                            );
+                        }
+                    }
+                }
 
                 ui.add_space(8.0);
                 ui.separator();
@@ -619,15 +876,26 @@ impl eframe::App for App {
                 let mut to_remove = None;
                 for (i, file) in self.files.iter().enumerate() {
                     ui.horizontal(|ui| {
-                        if ui.small_button("✕").clicked() {
+                        let trash =
+                            egui::RichText::new("🗑").color(ui.visuals().error_fg_color);
+                        if ui
+                            .small_button(trash)
+                            .on_hover_text("Remove this file")
+                            .clicked()
+                        {
                             to_remove = Some(i);
                         }
                         ui.vertical(|ui| {
                             ui.label(egui::RichText::new(&file.data.file_name).strong());
                             let ipts = ipts_of_path(&file.data.path)
                                 .unwrap_or_else(|| "IPTS ?".to_owned());
+                            let pcharge = file
+                                .data
+                                .total_pcharge_c
+                                .map(|c| format!(" — {c:.3} C"))
+                                .unwrap_or_default();
                             ui.label(format!(
-                                "{ipts} — {} — total counts: {}",
+                                "{ipts} — {} — total counts: {}{pcharge}",
                                 file.data.monitor_group, file.data.total_counts
                             ));
                         });
@@ -678,34 +946,59 @@ impl eframe::App for App {
 
             let plot_height = (ui.available_height() - 12.0) / 2.0;
             let log_y = self.settings.log_y;
+            let normalize = self.settings.normalize;
 
+            // With normalization on, files without proton charge data fall
+            // back to raw counts (flagged in the settings panel).
+            let tof_series: Vec<_> = self
+                .files
+                .iter()
+                .map(|f| {
+                    let ys = if normalize {
+                        f.series.rate.as_ref().unwrap_or(&f.series.counts)
+                    } else {
+                        &f.series.counts
+                    };
+                    (&f.data.file_name, &f.series.tof_us, ys)
+                })
+                .collect();
             counts_plot(
                 "tof_plot",
                 "TOF (µs)",
+                if normalize { "Counts/(s·pulse)" } else { "Counts" },
                 plot_height,
                 log_y,
                 ui,
-                self.files
-                    .iter()
-                    .map(|f| (&f.data.file_name, &f.series.tof_us, &f.series.counts)),
+                &tof_series,
             );
 
             ui.add_space(8.0);
 
+            let lambda_series: Vec<_> = self
+                .files
+                .iter()
+                .map(|f| {
+                    let ys = if normalize {
+                        f.series.spectral.as_ref().unwrap_or(&f.series.counts)
+                    } else {
+                        &f.series.counts
+                    };
+                    (&f.data.file_name, &f.series.lambda_angstroms, ys)
+                })
+                .collect();
             let lambda_height = ui.available_height();
             counts_plot(
                 "lambda_plot",
                 "Lambda (Å)",
+                if normalize {
+                    "Counts/(MW·s·Å)"
+                } else {
+                    "Counts"
+                },
                 lambda_height,
                 log_y,
                 ui,
-                self.files.iter().map(|f| {
-                    (
-                        &f.data.file_name,
-                        &f.series.lambda_angstroms,
-                        &f.series.counts,
-                    )
-                }),
+                &lambda_series,
             );
         });
     }

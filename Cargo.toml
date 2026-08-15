@@ -10,4 +10,5 @@ eframe = "0.36"
 egui = "0.36"
 egui_plot = "0.37.0"
 hdf5-metno = "0.14.0"
+image = { version = "0.25", default-features = false, features = ["png"] }
 rfd = { version = "0.17", default-features = false, features = ["gtk3"] }
