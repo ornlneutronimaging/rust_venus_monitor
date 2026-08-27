@@ -8,24 +8,44 @@ files, with export of the histogrammed data to CSV. Port of the
 
 - Loads the first non-empty `/entry/monitor*` group of each NeXus file
   (`event_time_offset`, `total_counts`).
+- Can instead load the first non-empty detector bank (`/entry/bank*_events`,
+  e.g. `bank100_events` — the Timepix detector on VENUS): pick **Detector
+  bank** as the source in the GUI, or pass `--bank` in headless mode. Bank
+  groups hold up to tens of billions of events, so they are streamed once
+  into fine 0.1 µs TOF bins (both all events and the zero-charge-filtered
+  histogram) instead of being kept in RAM; in the GUI this runs on a
+  background thread with a progress bar (~10 s per 6 GB, a few minutes for
+  the largest runs). Bin-size changes then rebin the fine histogram, snapped
+  to 0.1 µs multiples. `event_id` (pixel IDs) is not read.
 - Histograms the event time offsets (stored in **microseconds**) with a
   configurable bin size.
 - Displays two plots for all loaded files at once:
   - Counts vs TOF (µs), log-y by default
   - Counts vs wavelength λ (Å), with `λ = 0.3954 × TOF(µs) / distance(cm)`
-- Reads the proton charge of the run (total, shown in the loaded-files list,
-  and per pulse) and offers the count-rate normalization of Matt Frost's
-  `banktools.py` (ORNL-NTD): with **Normalize (banktools)** checked, events
-  from pulses with zero proton charge are dropped and the plots show
-  - TOF plot: instantaneous count rate in counts/(s·pulse)
-    (`instantCountrate`)
-  - λ plot: normalized spectral count rate in counts/(MW·s·Å), assuming
-    59.9 pulses/s at 1.4 MW (`spectrumCountRate`; this app uses its own
-    λ = 0.3954 factor rather than banktools' 3.956)
-- Exports one CSV per file: `tof (µs), lambda (Å), counts` with the settings
-  recorded in `#` header lines. When the file has proton-charge data the CSV
-  also gets `rate (counts/s/pulse)` and `spectral (counts/MW/s/Å)` columns
-  plus the total proton charge and good-pulse count in the header.
+- Shows, per loaded file, the acquisition date/time (`/entry/start_time`),
+  the IPTS, monitor group, total counts, total proton charge and the source
+  pulse frequency of the run (`/entry/DASlogs/frequency`), plus a **🔍**
+  button that opens the file in the NeXus Viewer tool
+  (`/SNS/VENUS/shared/software/git/rust_nexus_viewer`).
+- Reads the proton charge of the run (total and per pulse) and offers two
+  normalizations via the **Normalize** setting:
+  - **Proton charge**: counts divided by the total proton charge of the run —
+    both plots show counts/C, letting runs of different length/beam power be
+    compared directly.
+  - **banktools**: the count-rate normalization of Matt Frost's
+    `banktools.py` (ORNL-NTD) — events from pulses with zero proton charge
+    are dropped and the plots show
+    - TOF plot: instantaneous count rate in counts/(s·pulse)
+      (`instantCountrate`)
+    - λ plot: normalized spectral count rate in counts/(MW·s·Å), assuming
+      59.9 pulses/s at 1.4 MW (`spectrumCountRate`; this app uses its own
+      λ = 0.3954 factor rather than banktools' 3.956)
+- Exports one CSV per file: `tof (µs), lambda (Å), counts` with the settings,
+  acquisition time and frequency recorded in `#` header lines. When the file
+  has proton-charge data the CSV also gets `counts/C`,
+  `rate (counts/s/pulse)` and `spectral (counts/MW/s/Å)` columns plus the
+  total proton charge and good-pulse count in the header. Bank exports are
+  named `<run>_bank<N>_data_<timestamp>.csv`.
 
 The ORNL Neutron Imaging logo (`assets/imaging_logo.png`, a resized copy of
 `/SNS/VENUS/shared/software/logos/ImagingLogo.png`) is embedded in the binary

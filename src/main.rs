@@ -7,8 +7,10 @@ mod nexus;
 use anyhow::Result;
 use eframe::egui;
 use egui_plot::{log_grid_spacer, HoverPosition, Legend, Line, Plot, PlotPoints};
-use nexus::MonitorData;
+use nexus::{EventData, MonitorData};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc};
 
 /// lambda(A) = LAMBDA_FACTOR * TOF(us) / distance(cm)
 const LAMBDA_FACTOR: f64 = 0.3954;
@@ -21,6 +23,18 @@ const BANKTOOLS_PULSES_PER_S: f64 = 59.9;
 const BANKTOOLS_BEAM_MW: f64 = 1.4;
 
 const VENUS_ROOT: &str = "/SNS/VENUS";
+
+/// NeXus Viewer launcher (rebuilds the viewer if its sources changed).
+const NEXUS_VIEWER_LAUNCHER: &str =
+    "/SNS/VENUS/shared/software/git/rust_nexus_viewer/launch_nexus_viewer.sh";
+
+/// Acquisition start time for display: "2026-06-12 18:06:16" from the ISO
+/// string stored in /entry/start_time (shown raw if it doesn't parse).
+fn format_start_time(iso: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(iso)
+        .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string())
+        .unwrap_or_else(|_| iso.to_owned())
+}
 
 /// ORNL Neutron Imaging team logo (resized copy of
 /// /SNS/VENUS/shared/software/logos/ImagingLogo.png), embedded in the binary.
@@ -150,6 +164,8 @@ Run numbers are located automatically in /SNS/VENUS/IPTS-*/nexus/.
 
 Options for --export mode:
   --runs <list>      run numbers, e.g. \"23600,23610-23612\"
+  --bank             load the first non-empty detector bank (bank*_events)
+                     instead of the beam monitor (streamed; minutes for large runs)
   --bin-size <us>    histogram bin size in microseconds (default 100)
   --distance <m>     distance source-monitor in meters (default 25)
   --offset <us>      monitor offset in microseconds (default 0)
@@ -202,6 +218,7 @@ fn headless_export(args: &[String]) -> Result<()> {
     let mut output_dir: Option<PathBuf> = None;
     let mut files: Vec<PathBuf> = Vec::new();
     let mut runs: Vec<u32> = Vec::new();
+    let mut bank = false;
 
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -212,6 +229,7 @@ fn headless_export(args: &[String]) -> Result<()> {
         match arg.as_str() {
             "--export" => output_dir = Some(PathBuf::from(value("--export")?)),
             "--runs" => runs.extend(parse_runs(value("--runs")?)?),
+            "--bank" => bank = true,
             "--bin-size" => settings.bin_size_us = value("--bin-size")?.parse()?,
             "--distance" => settings.distance_source_monitor_m = value("--distance")?.parse()?,
             "--offset" => settings.monitor_offset_us = value("--offset")?.parse()?,
@@ -241,7 +259,11 @@ fn headless_export(args: &[String]) -> Result<()> {
     std::fs::create_dir_all(&output_dir)?;
 
     for path in &files {
-        let data = nexus::load_monitor(path)?;
+        let data = if bank {
+            load_bank_with_progress(path)?
+        } else {
+            nexus::load_monitor(path)?
+        };
         let series = histogram(&data, &settings);
         let loaded = LoadedFile { data, series };
         let out = export_csv(&output_dir, &loaded, &settings)?;
@@ -256,6 +278,34 @@ fn headless_export(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Stream a detector bank in the calling terminal, printing progress.
+fn load_bank_with_progress(path: &Path) -> Result<MonitorData> {
+    let progress = nexus::LoadProgress::default();
+    std::thread::scope(|scope| {
+        let handle = scope.spawn(|| nexus::load_bank(path, &progress));
+        while !handle.is_finished() {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            if let Some(f) = progress.fraction() {
+                eprint!("\r{}: {:.0}%   ", path.display(), f * 100.0);
+            }
+        }
+        eprintln!();
+        handle.join().expect("bank loader thread panicked")
+    })
+}
+
+/// Which normalization the plots display.
+#[derive(Clone, Copy, PartialEq)]
+enum Normalization {
+    /// Raw counts.
+    None,
+    /// Counts / total proton charge of the run (counts/C).
+    ProtonCharge,
+    /// banktools.py count-rate normalization (drop zero-charge pulses,
+    /// counts/(s·pulse) vs TOF and counts/(MW·s·Å) vs lambda).
+    Banktools,
+}
+
 #[derive(Clone, PartialEq)]
 struct Settings {
     bin_size_us: f64,
@@ -263,9 +313,7 @@ struct Settings {
     monitor_offset_us: f64,
     max_tof_us: f64,
     log_y: bool,
-    /// banktools.py count-rate normalization (drop zero-charge pulses,
-    /// counts/(s·pulse) vs TOF and counts/(MW·s·Å) vs lambda).
-    normalize: bool,
+    normalize: Normalization,
 }
 
 impl Default for Settings {
@@ -276,7 +324,7 @@ impl Default for Settings {
             monitor_offset_us: 0.0,
             max_tof_us: 3.0 * SNS_FRAME_US,
             log_y: true,
-            normalize: false,
+            normalize: Normalization::None,
         }
     }
 }
@@ -288,6 +336,9 @@ struct Series {
     tof_us: Vec<f64>,
     lambda_angstroms: Vec<f64>,
     counts: Vec<f64>,
+    /// Counts divided by the total proton charge of the run, in counts/C.
+    /// None if the file has no /entry/proton_charge.
+    per_charge: Option<Vec<f64>>,
     /// Instantaneous count rate in counts/(s·pulse), banktools instantCountrate.
     /// None if the file has no per-pulse proton charge / event_index data.
     rate: Option<Vec<f64>>,
@@ -316,6 +367,19 @@ struct App {
     /// Recently used NeXus files, most recent first (persisted on disk).
     recent: Vec<PathBuf>,
     logo: Option<egui::TextureHandle>,
+    /// Load detector banks (bank*_events) instead of beam monitors.
+    source_bank: bool,
+    /// Bank files waiting for the background loader.
+    pending_banks: VecDeque<PathBuf>,
+    /// Bank load currently running on a background thread.
+    loading: Option<LoadJob>,
+}
+
+struct LoadJob {
+    path: PathBuf,
+    file_name: String,
+    rx: mpsc::Receiver<anyhow::Result<MonitorData>>,
+    progress: Arc<nexus::LoadProgress>,
 }
 
 impl App {
@@ -331,6 +395,9 @@ impl App {
             run_input: String::new(),
             recent: load_recent_files(),
             logo: None,
+            source_bank: false,
+            pending_banks: VecDeque::new(),
+            loading: None,
         };
         for p in paths {
             // A bare number on the command line is a run number, not a path.
@@ -370,28 +437,87 @@ impl App {
         }
     }
 
+    /// Is this file already loaded as a bank (true) / monitor (false)?
+    fn is_loaded(&self, path: &Path, bank: bool) -> bool {
+        self.files
+            .iter()
+            .any(|f| f.data.path == path && f.data.monitor_group.starts_with("bank") == bank)
+    }
+
     fn load_file(&mut self, path: &Path) {
-        if self.files.iter().any(|f| f.data.path == path) {
+        if self.source_bank {
+            let queued = self.pending_banks.iter().any(|p| p == path)
+                || self.loading.as_ref().is_some_and(|j| j.path == path);
+            if self.is_loaded(path, true) || queued {
+                return;
+            }
+            self.pending_banks.push_back(path.to_path_buf());
+            return;
+        }
+        if self.is_loaded(path, false) {
             return;
         }
         match nexus::load_monitor(path) {
-            Ok(data) => {
-                // Remember the nexus/ folder of this file's IPTS for the next dialog.
-                self.last_dir = ipts_of_path(path)
-                    .and_then(|s| s.strip_prefix("IPTS-")?.parse().ok())
-                    .map(ipts_nexus_dir)
-                    .or_else(|| path.parent().map(Path::to_path_buf));
-                self.files.push(LoadedFile {
-                    data,
-                    series: Series::default(),
-                });
-                self.computed_with = None;
-                self.recent.retain(|p| p != path);
-                self.recent.insert(0, path.to_path_buf());
-                self.recent.truncate(MAX_RECENT);
-                save_recent_files(&self.recent);
-            }
+            Ok(data) => self.add_loaded(data),
             Err(e) => self.messages.push(format!("Error: {e:#}")),
+        }
+    }
+
+    fn add_loaded(&mut self, data: MonitorData) {
+        // Remember the nexus/ folder of this file's IPTS for the next dialog.
+        self.last_dir = ipts_of_path(&data.path)
+            .and_then(|s| s.strip_prefix("IPTS-")?.parse().ok())
+            .map(ipts_nexus_dir)
+            .or_else(|| data.path.parent().map(Path::to_path_buf));
+        self.recent.retain(|p| *p != data.path);
+        self.recent.insert(0, data.path.clone());
+        self.recent.truncate(MAX_RECENT);
+        save_recent_files(&self.recent);
+        self.files.push(LoadedFile {
+            data,
+            series: Series::default(),
+        });
+        self.computed_with = None;
+    }
+
+    /// Start the next queued bank load and collect the result of the running one.
+    fn poll_bank_loading(&mut self, ctx: &egui::Context) {
+        if self.loading.is_none() {
+            if let Some(path) = self.pending_banks.pop_front() {
+                let progress = Arc::new(nexus::LoadProgress::default());
+                let (tx, rx) = mpsc::channel();
+                let thread_progress = Arc::clone(&progress);
+                let thread_path = path.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(nexus::load_bank(&thread_path, &thread_progress));
+                });
+                self.loading = Some(LoadJob {
+                    file_name: path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.display().to_string()),
+                    path,
+                    rx,
+                    progress,
+                });
+            }
+        }
+        if let Some(job) = self.loading.take() {
+            match job.rx.try_recv() {
+                Ok(Ok(data)) => {
+                    self.messages
+                        .push(format!("Loaded {} ({})", data.file_name, data.monitor_group));
+                    self.add_loaded(data);
+                }
+                Ok(Err(e)) => self.messages.push(format!("Error: {e:#}")),
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(200));
+                    self.loading = Some(job);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self
+                    .messages
+                    .push(format!("Error: bank load of {} failed", job.file_name)),
+            }
         }
     }
 
@@ -424,6 +550,32 @@ impl App {
         }
     }
 
+    /// Open a file in the NeXus Viewer tool (separate app, own window).
+    fn open_in_nexus_viewer(&mut self, path: &Path) {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        match std::process::Command::new(NEXUS_VIEWER_LAUNCHER)
+            .arg(path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(mut child) => {
+                // Reap the child when it exits so it never lingers as a zombie.
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                self.messages.push(format!("Opened {name} in NeXus Viewer"));
+            }
+            Err(e) => self
+                .messages
+                .push(format!("Error: cannot launch NeXus Viewer: {e}")),
+        }
+    }
+
     fn export_dialog(&mut self) {
         let mut dialog = rfd::FileDialog::new();
         if let Some(dir) = &self.last_dir {
@@ -441,8 +593,14 @@ impl App {
     }
 }
 
-fn histogram(data: &MonitorData, settings: &Settings) -> Series {
-    let events_us = &data.event_time_offset_us;
+/// All-events histogram of in-memory monitor events, plus the zero-charge
+/// filtered histogram when pulse data is present. Returns (bin, counts,
+/// Some((filtered counts, pulses with charge > 0))).
+fn histogram_raw(
+    events_us: &[f32],
+    data: &MonitorData,
+    settings: &Settings,
+) -> (f64, Vec<f64>, Option<(Vec<f64>, usize)>) {
     let bin = settings.bin_size_us.max(0.001);
     let n_bins = (settings.max_tof_us / bin).floor() as usize;
 
@@ -459,24 +617,12 @@ fn histogram(data: &MonitorData, settings: &Settings) -> Series {
             counts[idx] += 1.0;
         }
     }
-    let distance_cm = settings.distance_source_monitor_m * 100.0;
-    let tof_us: Vec<f64> = (0..n_bins)
-        .map(|i| i as f64 * bin - settings.monitor_offset_us)
-        .collect();
-    let lambda_angstroms: Vec<f64> = tof_us
-        .iter()
-        .map(|&t| LAMBDA_FACTOR * t / distance_cm)
-        .collect();
 
-    // banktools.py normalization: histogram only the events of pulses with
-    // proton charge > 0, then scale to counts/(s·pulse) (instantCountrate)
-    // and counts/(MW·s·Å) (spectrumCountRate).
-    let mut rate = None;
-    let mut spectral = None;
-    let mut good_pulses = None;
+    // Histogram only the events of pulses with proton charge > 0.
+    let mut filtered = None;
     let n_pulses = data.pulse_charge_c.len().min(data.event_index.len());
     if n_pulses > 0 {
-        let mut filtered = vec![0.0_f64; n_bins];
+        let mut good = vec![0.0_f64; n_bins];
         let mut n_good = 0_usize;
         for i in 0..n_pulses {
             if data.pulse_charge_c[i] <= 0.0 {
@@ -491,25 +637,84 @@ fn histogram(data: &MonitorData, settings: &Settings) -> Series {
             };
             for &e in &events_us[start..end] {
                 if let Some(idx) = bin_index(e) {
-                    filtered[idx] += 1.0;
+                    good[idx] += 1.0;
                 }
             }
         }
         if n_good > 0 {
-            let per_s_pulse = 1.0 / (bin * 1e-6 * n_good as f64);
-            let d_lambda = bin * LAMBDA_FACTOR / distance_cm;
-            let per_mw_s_angstrom =
-                BANKTOOLS_PULSES_PER_S / BANKTOOLS_BEAM_MW / (d_lambda * n_good as f64);
-            rate = Some(filtered.iter().map(|&c| c * per_s_pulse).collect());
-            spectral = Some(filtered.iter().map(|&c| c * per_mw_s_angstrom).collect());
-            good_pulses = Some(n_good);
+            filtered = Some((good, n_good));
         }
+    }
+    (bin, counts, filtered)
+}
+
+/// Rebin the fine pre-binned histograms of a streamed detector bank. The
+/// requested bin size is snapped to a multiple of the fine bin width.
+fn histogram_fine(
+    all: &[f64],
+    good: &[f64],
+    good_pulses: usize,
+    settings: &Settings,
+) -> (f64, Vec<f64>, Option<(Vec<f64>, usize)>) {
+    let step = (settings.bin_size_us.max(nexus::FINE_BIN_US) / nexus::FINE_BIN_US).round() as usize;
+    let step = step.max(1);
+    let bin = step as f64 * nexus::FINE_BIN_US;
+    let n_bins = ((settings.max_tof_us / bin).floor() as usize).min(all.len() / step);
+    let rebin = |fine: &[f64]| -> Vec<f64> {
+        (0..n_bins)
+            .map(|i| fine[i * step..(i + 1) * step].iter().sum())
+            .collect()
+    };
+    let counts = rebin(all);
+    let filtered = (good_pulses > 0).then(|| (rebin(good), good_pulses));
+    (bin, counts, filtered)
+}
+
+fn histogram(data: &MonitorData, settings: &Settings) -> Series {
+    let (bin, counts, filtered) = match &data.events {
+        EventData::Raw(events_us) => histogram_raw(events_us, data, settings),
+        EventData::Fine {
+            all,
+            good,
+            good_pulses,
+        } => histogram_fine(all, good, *good_pulses, settings),
+    };
+
+    let distance_cm = settings.distance_source_monitor_m * 100.0;
+    let tof_us: Vec<f64> = (0..counts.len())
+        .map(|i| i as f64 * bin - settings.monitor_offset_us)
+        .collect();
+    let lambda_angstroms: Vec<f64> = tof_us
+        .iter()
+        .map(|&t| LAMBDA_FACTOR * t / distance_cm)
+        .collect();
+
+    // Proton-charge normalization: counts / total charge of the run.
+    let per_charge = data
+        .total_pcharge_c
+        .filter(|&pc| pc > 0.0)
+        .map(|pc| counts.iter().map(|&c| c / pc).collect());
+
+    // banktools.py normalization: scale the zero-charge filtered histogram to
+    // counts/(s·pulse) (instantCountrate) and counts/(MW·s·Å) (spectrumCountRate).
+    let mut rate = None;
+    let mut spectral = None;
+    let mut good_pulses = None;
+    if let Some((good, n_good)) = filtered {
+        let per_s_pulse = 1.0 / (bin * 1e-6 * n_good as f64);
+        let d_lambda = bin * LAMBDA_FACTOR / distance_cm;
+        let per_mw_s_angstrom =
+            BANKTOOLS_PULSES_PER_S / BANKTOOLS_BEAM_MW / (d_lambda * n_good as f64);
+        rate = Some(good.iter().map(|&c| c * per_s_pulse).collect());
+        spectral = Some(good.iter().map(|&c| c * per_mw_s_angstrom).collect());
+        good_pulses = Some(n_good);
     }
 
     Series {
         tof_us,
         lambda_angstroms,
         counts,
+        per_charge,
         rate,
         spectral,
         good_pulses,
@@ -524,20 +729,30 @@ fn export_csv(folder: &Path, file: &LoadedFile, settings: &Settings) -> Result<P
         .next()
         .unwrap_or(&file.data.file_name);
     let time_stamp = chrono::Local::now().format("%Y-%m-%d_%Hh%Mm%Ss");
-    let out_path = folder.join(format!("{base}_monitor_data_{time_stamp}.csv"));
+    let group = &file.data.monitor_group;
+    let label = if group.starts_with("bank") {
+        group.trim_end_matches("_events")
+    } else {
+        "monitor"
+    };
+    let out_path = folder.join(format!("{base}_{label}_data_{time_stamp}.csv"));
 
+    let per_charge = file.series.per_charge.as_deref();
     let normalized = file.series.rate.as_deref().zip(file.series.spectral.as_deref());
 
     let mut out = String::new();
-    if normalized.is_some() {
-        out.push_str(
-            "# tof (us), lambda (Angstroms), Counts, \
-             rate (counts/s/pulse), spectral (counts/MW/s/Angstrom)\n",
-        );
-    } else {
-        out.push_str("# tof (us), lambda (Angstroms), Counts\n");
+    out.push_str("# tof (us), lambda (Angstroms), Counts");
+    if per_charge.is_some() {
+        out.push_str(", counts/C");
     }
+    if normalized.is_some() {
+        out.push_str(", rate (counts/s/pulse), spectral (counts/MW/s/Angstrom)");
+    }
+    out.push('\n');
     out.push_str(&format!("# nexus: {}\n", file.data.file_name));
+    if let Some(start) = &file.data.start_time {
+        out.push_str(&format!("# acquired: {start}\n"));
+    }
     out.push_str(&format!("# monitor group: {}\n", file.data.monitor_group));
     out.push_str(&format!(
         "# distance source-monitor (m): {}\n",
@@ -552,6 +767,9 @@ fn export_csv(folder: &Path, file: &LoadedFile, settings: &Settings) -> Result<P
     if let Some(pcharge) = file.data.total_pcharge_c {
         out.push_str(&format!("# total proton charge (C): {pcharge}\n"));
     }
+    if let Some(freq) = file.data.frequency_hz {
+        out.push_str(&format!("# frequency (Hz): {freq}\n"));
+    }
     if let Some(n_good) = file.series.good_pulses {
         out.push_str(&format!("# pulses with proton charge > 0: {n_good}\n"));
     }
@@ -563,13 +781,14 @@ fn export_csv(folder: &Path, file: &LoadedFile, settings: &Settings) -> Result<P
         .zip(&file.series.counts)
         .enumerate()
     {
-        match normalized {
-            Some((rate, spectral)) => out.push_str(&format!(
-                "{t},{l:.6},{c:.0},{:.6},{:.6}\n",
-                rate[i], spectral[i]
-            )),
-            None => out.push_str(&format!("{t},{l:.6},{c:.0}\n")),
+        out.push_str(&format!("{t},{l:.6},{c:.0}"));
+        if let Some(pc) = per_charge {
+            out.push_str(&format!(",{:.6}", pc[i]));
         }
+        if let Some((rate, spectral)) = normalized {
+            out.push_str(&format!(",{:.6},{:.6}", rate[i], spectral[i]));
+        }
+        out.push('\n');
     }
     std::fs::write(&out_path, out)?;
     Ok(out_path)
@@ -656,6 +875,7 @@ fn counts_plot(
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.poll_bank_loading(ui.ctx());
         self.recompute_if_needed();
 
         egui::Panel::left("settings")
@@ -735,8 +955,41 @@ impl eframe::App for App {
                 });
 
                 ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("Source");
+                    ui.selectable_value(&mut self.source_bank, false, "Monitor");
+                    ui.selectable_value(&mut self.source_bank, true, "Detector bank")
+                        .on_hover_text(
+                            "First non-empty /entry/bank*_events group.\n\
+                             Bank files can hold billions of events: they are\n\
+                             streamed once into 0.1 µs bins on a background\n\
+                             thread (minutes for large runs).",
+                        );
+                });
+
+                ui.add_space(4.0);
                 if ui.button("📂 Open NeXus file(s)…").clicked() {
                     self.open_files_dialog();
+                }
+
+                if let Some(job) = &self.loading {
+                    ui.add_space(4.0);
+                    let fraction = job.progress.fraction();
+                    let text = match fraction {
+                        Some(f) => format!("Loading {} — {:.0}%", job.file_name, f * 100.0),
+                        None => format!("Loading {}…", job.file_name),
+                    };
+                    ui.add(egui::ProgressBar::new(fraction.unwrap_or(0.0)).text(text));
+                    if !self.pending_banks.is_empty() {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} more bank load(s) queued",
+                                self.pending_banks.len()
+                            ))
+                            .weak()
+                            .small(),
+                        );
+                    }
                 }
 
                 if !self.recent.is_empty() {
@@ -844,27 +1097,51 @@ impl eframe::App for App {
                         ui.checkbox(&mut self.settings.log_y, "");
                         ui.end_row();
 
-                        ui.label("Normalize (banktools)").on_hover_text(
-                            "Count-rate normalization after Matt Frost's banktools.py:\n\
-                             events from pulses with zero proton charge are dropped;\n\
-                             TOF plot shows counts/(s·pulse), lambda plot shows\n\
-                             counts/(MW·s·Å) assuming 59.9 pulses/s at 1.4 MW.",
-                        );
-                        ui.checkbox(&mut self.settings.normalize, "");
+                        ui.label("Normalize");
+                        ui.vertical(|ui| {
+                            ui.selectable_value(
+                                &mut self.settings.normalize,
+                                Normalization::None,
+                                "None",
+                            );
+                            ui.selectable_value(
+                                &mut self.settings.normalize,
+                                Normalization::ProtonCharge,
+                                "Proton charge",
+                            )
+                            .on_hover_text(
+                                "Divide the counts by the total proton charge of\n\
+                                 the run (/entry/proton_charge): plots show counts/C.",
+                            );
+                            ui.selectable_value(
+                                &mut self.settings.normalize,
+                                Normalization::Banktools,
+                                "banktools",
+                            )
+                            .on_hover_text(
+                                "Count-rate normalization after Matt Frost's banktools.py:\n\
+                                 events from pulses with zero proton charge are dropped;\n\
+                                 TOF plot shows counts/(s·pulse), lambda plot shows\n\
+                                 counts/(MW·s·Å) assuming 59.9 pulses/s at 1.4 MW.",
+                            );
+                        });
                         ui.end_row();
                     });
-                if self.settings.normalize {
-                    for file in &self.files {
-                        if file.series.good_pulses.is_none() {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{}: no proton charge data, showing raw counts",
-                                    file.data.file_name
-                                ))
-                                .color(ui.visuals().warn_fg_color)
-                                .small(),
-                            );
-                        }
+                for file in &self.files {
+                    let missing = match self.settings.normalize {
+                        Normalization::None => false,
+                        Normalization::ProtonCharge => file.series.per_charge.is_none(),
+                        Normalization::Banktools => file.series.good_pulses.is_none(),
+                    };
+                    if missing {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{}: no proton charge data, showing raw counts",
+                                file.data.file_name
+                            ))
+                            .color(ui.visuals().warn_fg_color)
+                            .small(),
+                        );
                     }
                 }
 
@@ -874,6 +1151,7 @@ impl eframe::App for App {
                 ui.add_space(4.0);
 
                 let mut to_remove = None;
+                let mut to_view: Option<PathBuf> = None;
                 for (i, file) in self.files.iter().enumerate() {
                     ui.horizontal(|ui| {
                         let trash =
@@ -886,7 +1164,20 @@ impl eframe::App for App {
                             to_remove = Some(i);
                         }
                         ui.vertical(|ui| {
-                            ui.label(egui::RichText::new(&file.data.file_name).strong());
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(&file.data.file_name).strong());
+                                if ui
+                                    .small_button("🔍")
+                                    .on_hover_text("Open this file in the NeXus Viewer tool")
+                                    .clicked()
+                                {
+                                    to_view = Some(file.data.path.clone());
+                                }
+                            });
+                            if let Some(start) = &file.data.start_time {
+                                ui.label(format!("Acquired: {}", format_start_time(start)))
+                                    .on_hover_text(start);
+                            }
                             let ipts = ipts_of_path(&file.data.path)
                                 .unwrap_or_else(|| "IPTS ?".to_owned());
                             let pcharge = file
@@ -894,8 +1185,13 @@ impl eframe::App for App {
                                 .total_pcharge_c
                                 .map(|c| format!(" — {c:.3} C"))
                                 .unwrap_or_default();
+                            let freq = file
+                                .data
+                                .frequency_hz
+                                .map(|f| format!(" — {f:.1} Hz"))
+                                .unwrap_or_default();
                             ui.label(format!(
-                                "{ipts} — {} — total counts: {}{pcharge}",
+                                "{ipts} — {} — total counts: {}{pcharge}{freq}",
                                 file.data.monitor_group, file.data.total_counts
                             ));
                         });
@@ -903,6 +1199,9 @@ impl eframe::App for App {
                 }
                 if let Some(i) = to_remove {
                     self.files.remove(i);
+                }
+                if let Some(path) = to_view {
+                    self.open_in_nexus_viewer(&path);
                 }
                 if self.files.is_empty() {
                     ui.label(egui::RichText::new("No file loaded").weak());
@@ -954,10 +1253,14 @@ impl eframe::App for App {
                 .files
                 .iter()
                 .map(|f| {
-                    let ys = if normalize {
-                        f.series.rate.as_ref().unwrap_or(&f.series.counts)
-                    } else {
-                        &f.series.counts
+                    let ys = match normalize {
+                        Normalization::None => &f.series.counts,
+                        Normalization::ProtonCharge => {
+                            f.series.per_charge.as_ref().unwrap_or(&f.series.counts)
+                        }
+                        Normalization::Banktools => {
+                            f.series.rate.as_ref().unwrap_or(&f.series.counts)
+                        }
                     };
                     (&f.data.file_name, &f.series.tof_us, ys)
                 })
@@ -965,7 +1268,11 @@ impl eframe::App for App {
             counts_plot(
                 "tof_plot",
                 "TOF (µs)",
-                if normalize { "Counts/(s·pulse)" } else { "Counts" },
+                match normalize {
+                    Normalization::None => "Counts",
+                    Normalization::ProtonCharge => "Counts/C",
+                    Normalization::Banktools => "Counts/(s·pulse)",
+                },
                 plot_height,
                 log_y,
                 ui,
@@ -978,10 +1285,14 @@ impl eframe::App for App {
                 .files
                 .iter()
                 .map(|f| {
-                    let ys = if normalize {
-                        f.series.spectral.as_ref().unwrap_or(&f.series.counts)
-                    } else {
-                        &f.series.counts
+                    let ys = match normalize {
+                        Normalization::None => &f.series.counts,
+                        Normalization::ProtonCharge => {
+                            f.series.per_charge.as_ref().unwrap_or(&f.series.counts)
+                        }
+                        Normalization::Banktools => {
+                            f.series.spectral.as_ref().unwrap_or(&f.series.counts)
+                        }
                     };
                     (&f.data.file_name, &f.series.lambda_angstroms, ys)
                 })
@@ -990,10 +1301,10 @@ impl eframe::App for App {
             counts_plot(
                 "lambda_plot",
                 "Lambda (Å)",
-                if normalize {
-                    "Counts/(MW·s·Å)"
-                } else {
-                    "Counts"
+                match normalize {
+                    Normalization::None => "Counts",
+                    Normalization::ProtonCharge => "Counts/C",
+                    Normalization::Banktools => "Counts/(MW·s·Å)",
                 },
                 lambda_height,
                 log_y,
