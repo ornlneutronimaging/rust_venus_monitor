@@ -885,6 +885,39 @@ impl eframe::App for App {
         egui::Panel::left("settings")
             .default_size(330.0)
             .show(ui, |ui| {
+                // The settings column can outgrow a short window (or the
+                // large-text mode); scroll instead of clipping its bottom.
+                egui::ScrollArea::vertical()
+                    .id_salt("settings_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.settings_content(ui));
+            });
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            if self.files.is_empty() {
+                ui.centered_and_justified(|ui| {
+                    ui.label("Open one or more NeXus files to display the monitor signal");
+                });
+                return;
+            }
+
+// Both plots adapt to the window height; it is measured before
+            // entering the scroll area — inside one the available height is
+            // unbounded — and the minimum plot heights in the helper are
+            // what make the scroll bar appear on short windows.
+            let panel_h = ui.available_height();
+            egui::ScrollArea::vertical()
+                .id_salt("plots_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| self.plots_content(ui, panel_h));
+        });
+    }
+}
+
+impl App {
+    /// The settings column (the whole left panel body); its own method so
+    /// the panel can wrap it in a scroll area.
+    fn settings_content(&mut self, ui: &mut egui::Ui) {
                 ui.add_space(4.0);
                 let logo = self
                     .logo
@@ -1227,7 +1260,7 @@ impl eframe::App for App {
                 if !self.messages.is_empty() {
                     ui.add_space(8.0);
                     ui.separator();
-                    egui::ScrollArea::vertical().show(ui, |ui| {
+                    egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
                         for msg in self.messages.iter().rev() {
                             let color = if msg.starts_with("Error") || msg.contains("error") {
                                 ui.visuals().error_fg_color
@@ -1238,17 +1271,11 @@ impl eframe::App for App {
                         }
                     });
                 }
-            });
+    }
 
-        egui::CentralPanel::default().show(ui, |ui| {
-            if self.files.is_empty() {
-                ui.centered_and_justified(|ui| {
-                    ui.label("Open one or more NeXus files to display the monitor signal");
-                });
-                return;
-            }
-
-            let plot_height = (ui.available_height() - 12.0) / 2.0;
+    /// The TOF and lambda plots, splitting the measured panel height.
+    fn plots_content(&mut self, ui: &mut egui::Ui, panel_h: f32) {
+            let plot_height = ((panel_h - 12.0) / 2.0).max(140.0);
             let log_y = self.settings.log_y;
             let normalize = self.settings.normalize;
 
@@ -1302,7 +1329,10 @@ impl eframe::App for App {
                     (&f.data.file_name, &f.series.lambda_angstroms, ys)
                 })
                 .collect();
-            let lambda_height = ui.available_height();
+            let lambda_height = (panel_h
+                - ui.min_rect().height()
+                - ui.spacing().item_spacing.y)
+                .max(140.0);
             counts_plot(
                 "lambda_plot",
                 "Lambda (Å)",
@@ -1316,6 +1346,5 @@ impl eframe::App for App {
                 ui,
                 &lambda_series,
             );
-        });
     }
 }
