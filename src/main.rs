@@ -3,6 +3,7 @@
 //! Rust port of the venus_monitor_hdf5.ipynb notebook.
 
 mod nexus;
+mod zoom;
 
 use anyhow::Result;
 use eframe::egui;
@@ -207,7 +208,10 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "VENUS Monitor",
         options,
-        Box::new(move |_cc| Ok(Box::new(App::new(&files)))),
+        Box::new(move |cc| {
+            cc.egui_ctx.set_zoom_factor(zoom::load());
+            Ok(Box::new(App::new(&files)))
+        }),
     )
 }
 
@@ -906,6 +910,7 @@ impl eframe::App for App {
                     ui.heading("VENUS Monitor");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         egui::global_theme_preference_switch(ui);
+                        zoom::toggle_button(ui);
                     });
                 });
                 ui.add_space(6.0);
