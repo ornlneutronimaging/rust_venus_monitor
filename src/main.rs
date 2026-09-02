@@ -170,7 +170,9 @@ Options for --export mode:
   --bin-size <us>    histogram bin size in microseconds (default 100)
   --distance <m>     distance source-monitor in meters (default 23.726)
   --offset <us>      monitor offset in microseconds, added to the recorded
-                     event time (frame delay; default 0)
+                     event time. Default: the trigger delay stored in each
+                     file (DASlogs/BL10:Det:TH:BM1:TrigDelay); giving --offset
+                     uses that value for every file instead
   --max-tof <us>     histogram upper bound in microseconds (default 49998)";
 
 fn main() -> eframe::Result {
@@ -237,7 +239,10 @@ fn headless_export(args: &[String]) -> Result<()> {
             "--bank" => bank = true,
             "--bin-size" => settings.bin_size_us = value("--bin-size")?.parse()?,
             "--distance" => settings.distance_source_monitor_m = value("--distance")?.parse()?,
-            "--offset" => settings.monitor_offset_us = value("--offset")?.parse()?,
+            "--offset" => {
+                settings.monitor_offset_us = value("--offset")?.parse()?;
+                settings.offset_from_file = false;
+            }
             "--max-tof" => settings.max_tof_us = value("--max-tof")?.parse()?,
             other if other.starts_with("--") => bail!("unknown option {other}\n{USAGE}"),
             other => match other.parse::<u32>() {
@@ -315,6 +320,11 @@ enum Normalization {
 struct Settings {
     bin_size_us: f64,
     distance_source_monitor_m: f64,
+    /// Use each file's own trigger delay (DAS log BL10:Det:TH:BM1:TrigDelay)
+    /// as the monitor offset; `monitor_offset_us` is the manual fallback.
+    offset_from_file: bool,
+    /// Manual monitor offset in µs, used when `offset_from_file` is off or
+    /// the file has no trigger-delay log.
     monitor_offset_us: f64,
     max_tof_us: f64,
     log_y: bool,
@@ -326,6 +336,7 @@ impl Default for Settings {
         Self {
             bin_size_us: 100.0,
             distance_source_monitor_m: 23.726,
+            offset_from_file: true,
             monitor_offset_us: 0.0,
             max_tof_us: 3.0 * SNS_FRAME_US,
             log_y: true,
@@ -334,9 +345,33 @@ impl Default for Settings {
     }
 }
 
+/// Where the monitor offset applied to a file came from.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+enum OffsetSource {
+    /// The file's own DAS log BL10:Det:TH:BM1:TrigDelay.
+    #[default]
+    File,
+    /// The manual value of `Settings::monitor_offset_us`.
+    Manual,
+}
+
+impl Settings {
+    /// Monitor offset in µs to add to the recorded event time of `data`,
+    /// and where it came from.
+    fn monitor_offset_for(&self, data: &MonitorData) -> (f64, OffsetSource) {
+        match data.trig_delay_us {
+            Some(delay) if self.offset_from_file => (delay, OffsetSource::File),
+            _ => (self.monitor_offset_us, OffsetSource::Manual),
+        }
+    }
+}
+
 /// Histogrammed data derived from one file with the current settings.
 #[derive(Default, Clone)]
 struct Series {
+    /// Monitor offset in µs that was added to the recorded times, and its source.
+    offset_us: f64,
+    offset_source: OffsetSource,
     /// Left bin edges in µs, monitor offset already added (recorded time + offset).
     tof_us: Vec<f64>,
     lambda_angstroms: Vec<f64>,
@@ -686,8 +721,9 @@ fn histogram(data: &MonitorData, settings: &Settings) -> Series {
     };
 
     let distance_cm = settings.distance_source_monitor_m * 100.0;
+    let (offset_us, offset_source) = settings.monitor_offset_for(data);
     let tof_us: Vec<f64> = (0..counts.len())
-        .map(|i| i as f64 * bin + settings.monitor_offset_us)
+        .map(|i| i as f64 * bin + offset_us)
         .collect();
     let lambda_angstroms: Vec<f64> = tof_us
         .iter()
@@ -716,6 +752,8 @@ fn histogram(data: &MonitorData, settings: &Settings) -> Series {
     }
 
     Series {
+        offset_us,
+        offset_source,
         tof_us,
         lambda_angstroms,
         counts,
@@ -765,8 +803,12 @@ fn export_csv(folder: &Path, file: &LoadedFile, settings: &Settings) -> Result<P
     ));
     out.push_str(&format!("# bin size (us): {}\n", settings.bin_size_us));
     out.push_str(&format!(
-        "# monitor offset (us): {}\n",
-        settings.monitor_offset_us
+        "# monitor offset (us): {} ({})\n",
+        file.series.offset_us,
+        match file.series.offset_source {
+            OffsetSource::File => format!("DASlogs/{}", nexus::TRIG_DELAY_PV),
+            OffsetSource::Manual => "manual".to_owned(),
+        }
     ));
     out.push_str(&format!("# total counts: {}\n", file.data.total_counts));
     if let Some(pcharge) = file.data.total_pcharge_c {
@@ -1127,13 +1169,26 @@ impl App {
                         ui.end_row();
 
                         ui.label("Monitor offset (µs)");
-                        ui.add(
-                            egui::DragValue::new(&mut self.settings.monitor_offset_us).speed(1.0),
-                        )
-                        .on_hover_text(
-                            "Added to the recorded event time before computing TOF and lambda\n\
-                             (frame delay, e.g. 11394 µs for the VENUS monitor).",
-                        );
+                        ui.vertical(|ui| {
+                            ui.checkbox(&mut self.settings.offset_from_file, "From file")
+                                .on_hover_text(format!(
+                                    "Use each file's own beam monitor trigger delay\n\
+                                     (DAS log {}) as the offset added to the\n\
+                                     recorded event time. Files without that log\n\
+                                     fall back to the manual value below.",
+                                    nexus::TRIG_DELAY_PV
+                                ));
+                            ui.add_enabled(
+                                !self.settings.offset_from_file,
+                                egui::DragValue::new(&mut self.settings.monitor_offset_us)
+                                    .speed(1.0),
+                            )
+                            .on_hover_text(
+                                "Manual offset added to the recorded event time before\n\
+                                 computing TOF and lambda (frame delay, e.g. 11394 µs).\n\
+                                 Untick \"From file\" to edit.",
+                            );
+                        });
                         ui.end_row();
 
                         ui.label("Log counts axis");
@@ -1237,6 +1292,24 @@ impl App {
                                 "{ipts} — {} — total counts: {}{pcharge}{freq}",
                                 file.data.monitor_group, file.data.total_counts
                             ));
+                            let offset = match file.series.offset_source {
+                                OffsetSource::File => format!(
+                                    "Trigger delay: {:.2} µs (from file, used as offset)",
+                                    file.series.offset_us
+                                ),
+                                OffsetSource::Manual => match file.data.trig_delay_us {
+                                    Some(delay) => format!(
+                                        "Trigger delay: {delay:.2} µs (file) — manual offset {} µs used",
+                                        file.series.offset_us
+                                    ),
+                                    None => format!(
+                                        "No trigger delay in file — manual offset {} µs used",
+                                        file.series.offset_us
+                                    ),
+                                },
+                            };
+                            ui.label(offset)
+                                .on_hover_text(format!("DAS log {}", nexus::TRIG_DELAY_PV));
                         });
                     });
                 }

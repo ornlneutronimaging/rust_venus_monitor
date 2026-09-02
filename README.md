@@ -79,6 +79,12 @@ Inside the GUI:
 - Adjust the settings (bin size, max TOF, distance source–monitor, monitor
   offset, log axis), then `Export CSV…` and pick an output folder. One CSV
   per loaded file is written, named `<run>_monitor_data_<timestamp>.csv`.
+- **Monitor offset**: by default (`From file` ticked) each file uses its own
+  beam monitor trigger delay, the DAS log `BL10:Det:TH:BM1:TrigDelay`
+  (`/entry/DASlogs/BL10:Det:TH:BM1:TrigDelay/average_value`, µs), added to
+  the recorded event time. The value used is shown under each loaded file
+  and in the CSV header. Untick `From file` to apply one manual offset to
+  every file; files without that log always use the manual value.
 
 ### Headless CSV export (no GUI)
 
@@ -87,7 +93,8 @@ target/release/venus_monitor --export <output_dir> [options] [nexus_file | run_n
   --runs <list>      run numbers, e.g. "23600,23610-23612"
   --bin-size <us>    bin size in µs           (default 100)
   --distance <m>     source–monitor distance  (default 23.726)
-  --offset <us>      monitor offset in µs, added to the recorded event time (default 0)
+  --offset <us>      manual monitor offset in µs for every file; default is each
+                     file's own trigger delay (DASlogs/BL10:Det:TH:BM1:TrigDelay)
   --max-tof <us>     histogram upper bound    (default 49998 = 3 SNS frames)
 ```
 

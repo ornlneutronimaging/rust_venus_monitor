@@ -56,6 +56,10 @@ pub struct MonitorData {
     /// Source pulse frequency of the run in Hz
     /// (/entry/DASlogs/frequency/average_value).
     pub frequency_hz: Option<f64>,
+    /// Beam monitor trigger delay in µs from the DAS log [`TRIG_DELAY_PV`]
+    /// (/entry/DASlogs/BL10:Det:TH:BM1:TrigDelay/average_value); the offset to
+    /// add to the recorded event time. None if the file has no such log.
+    pub trig_delay_us: Option<f64>,
     pub events: EventData,
     pub total_counts: u64,
     /// Total proton charge of the run in Coulombs (/entry/proton_charge, pC).
@@ -66,6 +70,32 @@ pub struct MonitorData {
     /// Index of the first event of each pulse (event_index); empty if absent
     /// or already folded into `EventData::Fine`.
     pub event_index: Vec<u64>,
+}
+
+/// EPICS PV of the beam monitor trigger delay, stored under /entry/DASlogs.
+pub const TRIG_DELAY_PV: &str = "BL10:Det:TH:BM1:TrigDelay";
+
+/// First finite value of a DAS log, preferring `average_value` over `value`.
+fn read_daslog(entry: &hdf5::Group, log: &str) -> Option<f64> {
+    let group = entry.group("DASlogs").and_then(|g| g.group(log)).ok()?;
+    for name in ["average_value", "value"] {
+        if let Some(&v) = group
+            .dataset(name)
+            .and_then(|d| d.read_raw::<f64>())
+            .ok()
+            .as_ref()
+            .and_then(|v| v.first())
+        {
+            if v.is_finite() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn read_trig_delay(entry: &hdf5::Group) -> Option<f64> {
+    read_daslog(entry, TRIG_DELAY_PV)
 }
 
 fn read_total_pcharge(entry: &hdf5::Group) -> Option<f64> {
@@ -186,6 +216,7 @@ pub fn load_monitor(path: &Path) -> Result<MonitorData> {
             monitor_group: name.clone(),
             start_time: read_start_time(&entry),
             frequency_hz: read_frequency(&entry),
+            trig_delay_us: read_trig_delay(&entry),
             events: EventData::Raw(events),
             total_counts,
             total_pcharge_c: read_total_pcharge(&entry),
@@ -316,6 +347,7 @@ pub fn load_bank(path: &Path, progress: &LoadProgress) -> Result<MonitorData> {
             monitor_group: name.clone(),
             start_time: read_start_time(&entry),
             frequency_hz: read_frequency(&entry),
+            trig_delay_us: read_trig_delay(&entry),
             events: EventData::Fine {
                 all,
                 good,
