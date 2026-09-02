@@ -86,8 +86,8 @@ Inside the GUI:
 target/release/venus_monitor --export <output_dir> [options] [nexus_file | run_number ...]
   --runs <list>      run numbers, e.g. "23600,23610-23612"
   --bin-size <us>    bin size in µs           (default 100)
-  --distance <m>     source–monitor distance  (default 25)
-  --offset <us>      monitor offset in µs     (default 0)
+  --distance <m>     source–monitor distance  (default 23.726)
+  --offset <us>      monitor offset in µs, added to the recorded event time (default 0)
   --max-tof <us>     histogram upper bound    (default 49998 = 3 SNS frames)
 ```
 

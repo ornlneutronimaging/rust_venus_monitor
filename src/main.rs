@@ -168,8 +168,9 @@ Options for --export mode:
   --bank             load the first non-empty detector bank (bank*_events)
                      instead of the beam monitor (streamed; minutes for large runs)
   --bin-size <us>    histogram bin size in microseconds (default 100)
-  --distance <m>     distance source-monitor in meters (default 25)
-  --offset <us>      monitor offset in microseconds (default 0)
+  --distance <m>     distance source-monitor in meters (default 23.726)
+  --offset <us>      monitor offset in microseconds, added to the recorded
+                     event time (frame delay; default 0)
   --max-tof <us>     histogram upper bound in microseconds (default 49998)";
 
 fn main() -> eframe::Result {
@@ -324,7 +325,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             bin_size_us: 100.0,
-            distance_source_monitor_m: 25.0,
+            distance_source_monitor_m: 23.726,
             monitor_offset_us: 0.0,
             max_tof_us: 3.0 * SNS_FRAME_US,
             log_y: true,
@@ -336,7 +337,7 @@ impl Default for Settings {
 /// Histogrammed data derived from one file with the current settings.
 #[derive(Default, Clone)]
 struct Series {
-    /// Left bin edges in µs, monitor offset already subtracted.
+    /// Left bin edges in µs, monitor offset already added (recorded time + offset).
     tof_us: Vec<f64>,
     lambda_angstroms: Vec<f64>,
     counts: Vec<f64>,
@@ -686,7 +687,7 @@ fn histogram(data: &MonitorData, settings: &Settings) -> Series {
 
     let distance_cm = settings.distance_source_monitor_m * 100.0;
     let tof_us: Vec<f64> = (0..counts.len())
-        .map(|i| i as f64 * bin - settings.monitor_offset_us)
+        .map(|i| i as f64 * bin + settings.monitor_offset_us)
         .collect();
     let lambda_angstroms: Vec<f64> = tof_us
         .iter()
@@ -1105,7 +1106,7 @@ impl App {
                     .show(ui, |ui| {
                         ui.label("Bin size (µs)");
                         ui.add(
-                            egui::Slider::new(&mut self.settings.bin_size_us, 1.0..=10_000.0)
+                            egui::Slider::new(&mut self.settings.bin_size_us, 0.1..=10_000.0)
                                 .logarithmic(true),
                         );
                         ui.end_row();
@@ -1128,6 +1129,10 @@ impl App {
                         ui.label("Monitor offset (µs)");
                         ui.add(
                             egui::DragValue::new(&mut self.settings.monitor_offset_us).speed(1.0),
+                        )
+                        .on_hover_text(
+                            "Added to the recorded event time before computing TOF and lambda\n\
+                             (frame delay, e.g. 11394 µs for the VENUS monitor).",
                         );
                         ui.end_row();
 
