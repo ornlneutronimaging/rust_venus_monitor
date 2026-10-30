@@ -105,6 +105,16 @@ NeXus files, so all TOF axes here are in µs directly. (The original notebook
 labeled its bin slider "100ns" and divided the exported TOF by 10; that
 conversion does not match the stored data and was dropped.)
 
+## Log
+
+Every session (GUI or `--export`) appends to
+`/SNS/VENUS/shared/log/venus_monitor_<user>.log`, with the same naming and
+line format as the other VENUS tools so the **Log Browser** shows it: the
+command line, every file or run loaded (group, total counts, trigger delay),
+the source / normalization / offset switches, the slider values once a drag
+ends, every CSV export with its settings, and every error of the message
+list — plus a `PANIC` line should the program crash.
+
 ## Building
 
 Requires the system HDF5 library (present on the analysis machines) and a

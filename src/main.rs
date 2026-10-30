@@ -2,6 +2,7 @@
 //! events and display counts vs TOF (µs) and vs wavelength (Å).
 //! Rust port of the venus_monitor_hdf5.ipynb notebook.
 
+mod logger;
 mod nexus;
 mod zoom;
 
@@ -86,7 +87,9 @@ fn save_recent_files(recent: &[PathBuf]) {
         .filter_map(|p| p.to_str())
         .map(|s| format!("{s}\n"))
         .collect();
-    let _ = std::fs::write(path, text);
+    if let Err(e) = std::fs::write(&path, text) {
+        logger::warn(format!("Recent list not saved to {}: {e}", path.display()));
+    }
 }
 
 /// All IPTS numbers found under /SNS/VENUS, newest (highest) first.
@@ -176,17 +179,43 @@ Options for --export mode:
   --max-tof <us>     histogram upper bound in microseconds (default 49998)";
 
 fn main() -> eframe::Result {
+    // Shared VENUS log (venus_monitor_<user>.log), so what a user did and
+    // where it failed can be read back in the log browser.
+    if let Err(e) = logger::init() {
+        eprintln!("Warning: logging disabled — {e}");
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    logger::log(format!(
+        "Command line: venus_monitor {}",
+        if args.is_empty() { "(no arguments)".to_owned() } else { args.join(" ") }
+    ));
+    if let Ok(cwd) = std::env::current_dir() {
+        logger::log(format!("Working directory: {}", cwd.display()));
+    }
+    // A crash (panic) is the error users report most often without being
+    // able to say what happened: record it before the default hook prints
+    // it to the terminal nobody is looking at.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        logger::error(format!("PANIC: {info}"));
+        default_hook(info);
+    }));
 
     if args.iter().any(|a| a == "-h" || a == "--help") {
+        logger::log("--help requested, exiting");
         println!("{USAGE}");
         return Ok(());
     }
 
     if args.iter().any(|a| a == "--export") {
-        if let Err(e) = headless_export(&args) {
-            eprintln!("Error: {e:#}");
-            std::process::exit(1);
+        logger::log("Headless CSV export mode");
+        match headless_export(&args) {
+            Ok(()) => logger::log("Headless export done"),
+            Err(e) => {
+                logger::error(format!("Headless export failed: {e:#}"));
+                eprintln!("Error: {e:#}");
+                std::process::exit(1);
+            }
         }
         return Ok(());
     }
@@ -208,14 +237,19 @@ fn main() -> eframe::Result {
         viewport,
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         "VENUS Monitor",
         options,
         Box::new(move |cc| {
             cc.egui_ctx.set_zoom_factor(zoom::load());
             Ok(Box::new(App::new(&files)))
         }),
-    )
+    );
+    match &result {
+        Ok(()) => logger::log("Application closed"),
+        Err(e) => logger::error(format!("Application failed: {e}")),
+    }
+    result
 }
 
 fn headless_export(args: &[String]) -> Result<()> {
@@ -260,6 +294,7 @@ fn headless_export(args: &[String]) -> Result<()> {
             let (path, ipts) =
                 find_run(&ipts_list, run).with_context(|| format!("run {run} not found in any VENUS IPTS"))?;
             println!("Run {run}: found in IPTS-{ipts}");
+            logger::log(format!("Run {run}: found in IPTS-{ipts} ({})", path.display()));
             files.push(path);
         }
     }
@@ -267,8 +302,16 @@ fn headless_export(args: &[String]) -> Result<()> {
         bail!("no NeXus file or run number given\n{USAGE}");
     }
     std::fs::create_dir_all(&output_dir)?;
+    logger::log(format!(
+        "Headless export of {} file(s) to {} (source: {}; {})",
+        files.len(),
+        output_dir.display(),
+        if bank { "detector bank" } else { "monitor" },
+        settings.summary()
+    ));
 
     for path in &files {
+        logger::log(format!("Loading {} ({})", path.display(), if bank { "detector bank" } else { "monitor" }));
         let data = if bank {
             load_bank_with_progress(path)?
         } else {
@@ -277,6 +320,13 @@ fn headless_export(args: &[String]) -> Result<()> {
         let series = histogram(&data, &settings);
         let loaded = LoadedFile { data, series };
         let out = export_csv(&output_dir, &loaded, &settings)?;
+        logger::log(format!(
+            "{} ({}, total counts {}) -> {}",
+            loaded.data.file_name,
+            loaded.data.monitor_group,
+            loaded.data.total_counts,
+            out.display()
+        ));
         println!(
             "{} ({}, total counts {}) -> {}",
             loaded.data.file_name,
@@ -356,6 +406,27 @@ enum OffsetSource {
 }
 
 impl Settings {
+    /// One line for the log: every setting the histograms depend on.
+    fn summary(&self) -> String {
+        format!(
+            "bin size {} µs, max TOF {} µs, distance {} m, offset {}, normalize {}, log y {}",
+            self.bin_size_us,
+            self.max_tof_us,
+            self.distance_source_monitor_m,
+            if self.offset_from_file {
+                "from file".to_owned()
+            } else {
+                format!("manual {} µs", self.monitor_offset_us)
+            },
+            match self.normalize {
+                Normalization::None => "none",
+                Normalization::ProtonCharge => "proton charge",
+                Normalization::Banktools => "banktools",
+            },
+            self.log_y
+        )
+    }
+
     /// Monitor offset in µs to add to the recorded event time of `data`,
     /// and where it came from.
     fn monitor_offset_for(&self, data: &MonitorData) -> (f64, OffsetSource) {
@@ -453,27 +524,36 @@ impl App {
         self.ipts_input.trim().parse().ok()
     }
 
+    /// Show `msg` in the message list of the settings panel and write it to
+    /// the application log (as an error when the panel shows it as one).
+    fn message(&mut self, msg: String) {
+        if msg.starts_with("Error") || msg.contains("error") {
+            logger::error(&msg);
+        } else {
+            logger::log(&msg);
+        }
+        self.messages.push(msg);
+    }
+
     fn load_run(&mut self, run: u32) {
         match find_run(&self.ipts_list, run) {
             Some((path, ipts)) => {
-                self.messages
-                    .push(format!("Run {run}: found in IPTS-{ipts}"));
+                self.message(format!("Run {run}: found in IPTS-{ipts}"));
                 self.load_file(&path);
             }
-            None => self
-                .messages
-                .push(format!("Error: run {run} not found in any VENUS IPTS")),
+            None => self.message(format!("Error: run {run} not found in any VENUS IPTS")),
         }
     }
 
     fn load_runs(&mut self) {
+        logger::log(format!("Load run(s): '{}'", self.run_input.trim()));
         match parse_runs(&self.run_input) {
             Ok(runs) => {
                 for run in runs {
                     self.load_run(run);
                 }
             }
-            Err(e) => self.messages.push(format!("Error: {e:#}")),
+            Err(e) => self.message(format!("Error: {e:#}")),
         }
     }
 
@@ -489,17 +569,30 @@ impl App {
             let queued = self.pending_banks.iter().any(|p| p == path)
                 || self.loading.as_ref().is_some_and(|j| j.path == path);
             if self.is_loaded(path, true) || queued {
+                logger::log(format!("{} already loaded or queued as a detector bank", path.display()));
                 return;
             }
+            logger::log(format!("Queued detector bank load of {}", path.display()));
             self.pending_banks.push_back(path.to_path_buf());
             return;
         }
         if self.is_loaded(path, false) {
+            logger::log(format!("{} already loaded (monitor)", path.display()));
             return;
         }
+        logger::log(format!("Loading monitor data from {}", path.display()));
         match nexus::load_monitor(path) {
-            Ok(data) => self.add_loaded(data),
-            Err(e) => self.messages.push(format!("Error: {e:#}")),
+            Ok(data) => {
+                logger::log(format!(
+                    "Loaded {} ({}, total counts {}, trigger delay {})",
+                    data.file_name,
+                    data.monitor_group,
+                    data.total_counts,
+                    data.trig_delay_us.map(|d| format!("{d} µs")).unwrap_or_else(|| "none".to_owned())
+                ));
+                self.add_loaded(data)
+            }
+            Err(e) => self.message(format!("Error: {e:#}")),
         }
     }
 
@@ -528,6 +621,7 @@ impl App {
                 let (tx, rx) = mpsc::channel();
                 let thread_progress = Arc::clone(&progress);
                 let thread_path = path.clone();
+                logger::log(format!("Detector bank load started on a background thread: {}", path.display()));
                 std::thread::spawn(move || {
                     let _ = tx.send(nexus::load_bank(&thread_path, &thread_progress));
                 });
@@ -545,18 +639,18 @@ impl App {
         if let Some(job) = self.loading.take() {
             match job.rx.try_recv() {
                 Ok(Ok(data)) => {
-                    self.messages
-                        .push(format!("Loaded {} ({})", data.file_name, data.monitor_group));
+                    self.message(format!(
+                        "Loaded {} ({}, total counts {})",
+                        data.file_name, data.monitor_group, data.total_counts
+                    ));
                     self.add_loaded(data);
                 }
-                Ok(Err(e)) => self.messages.push(format!("Error: {e:#}")),
+                Ok(Err(e)) => self.message(format!("Error: {e:#}")),
                 Err(mpsc::TryRecvError::Empty) => {
                     ctx.request_repaint_after(std::time::Duration::from_millis(200));
                     self.loading = Some(job);
                 }
-                Err(mpsc::TryRecvError::Disconnected) => self
-                    .messages
-                    .push(format!("Error: bank load of {} failed", job.file_name)),
+                Err(mpsc::TryRecvError::Disconnected) => self.message(format!("Error: bank load of {} failed", job.file_name)),
             }
         }
     }
@@ -584,9 +678,12 @@ impl App {
             dialog = dialog.set_directory(&start_dir);
         }
         if let Some(paths) = dialog.pick_files() {
+            logger::log(format!("Open NeXus file(s): {} file(s) picked", paths.len()));
             for p in paths {
                 self.load_file(&p);
             }
+        } else {
+            logger::log("Open NeXus file(s): dialog cancelled");
         }
     }
 
@@ -596,6 +693,7 @@ impl App {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
+        logger::log(format!("Launching {NEXUS_VIEWER_LAUNCHER} {}", path.display()));
         match std::process::Command::new(NEXUS_VIEWER_LAUNCHER)
             .arg(path)
             .stdin(std::process::Stdio::null())
@@ -608,11 +706,9 @@ impl App {
                 std::thread::spawn(move || {
                     let _ = child.wait();
                 });
-                self.messages.push(format!("Opened {name} in NeXus Viewer"));
+                self.message(format!("Opened {name} in NeXus Viewer"));
             }
-            Err(e) => self
-                .messages
-                .push(format!("Error: cannot launch NeXus Viewer: {e}")),
+            Err(e) => self.message(format!("Error: cannot launch NeXus Viewer: {e}")),
         }
     }
 
@@ -622,12 +718,25 @@ impl App {
             dialog = dialog.set_directory(dir);
         }
         let Some(folder) = dialog.pick_folder() else {
+            logger::log("Export CSV: dialog cancelled");
             return;
         };
+        logger::log(format!(
+            "Export CSV of {} file(s) to {} ({})",
+            self.files.len(),
+            folder.display(),
+            self.settings.summary()
+        ));
         for file in &self.files {
             match export_csv(&folder, file, &self.settings) {
-                Ok(path) => self.messages.push(format!("Exported {}", path.display())),
-                Err(e) => self.messages.push(format!("Export error: {e:#}")),
+                Ok(path) => {
+                    logger::log(format!("Exported {}", path.display()));
+                    self.messages.push(format!("Exported {}", path.display()));
+                }
+                Err(e) => {
+                    logger::error(format!("Export error ({}): {e:#}", file.data.file_name));
+                    self.messages.push(format!("Export error: {e:#}"));
+                }
             }
         }
     }
@@ -1004,6 +1113,7 @@ impl App {
                         .show_ui(ui, |ui| {
                             if ui.selectable_label(self.ipts_input.is_empty(), "(any)").clicked()
                             {
+                                logger::log("IPTS: any");
                                 self.ipts_input.clear();
                             }
                             for &ipts in &self.ipts_list {
@@ -1012,6 +1122,7 @@ impl App {
                                     .selectable_label(selected, format!("IPTS-{ipts}"))
                                     .clicked()
                                 {
+                                    logger::log(format!("IPTS: IPTS-{ipts}"));
                                     self.ipts_input = ipts.to_string();
                                 }
                             }
@@ -1038,6 +1149,7 @@ impl App {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label("Source");
+                    let before = self.source_bank;
                     ui.selectable_value(&mut self.source_bank, false, "Monitor");
                     ui.selectable_value(&mut self.source_bank, true, "Detector bank")
                         .on_hover_text(
@@ -1046,6 +1158,12 @@ impl App {
                              streamed once into 0.1 µs bins on a background\n\
                              thread (minutes for large runs).",
                         );
+                    if self.source_bank != before {
+                        logger::log(format!(
+                            "Source: {}",
+                            if self.source_bank { "detector bank" } else { "monitor" }
+                        ));
+                    }
                 });
 
                 ui.add_space(4.0);
@@ -1108,9 +1226,11 @@ impl App {
                             }
                         });
                     if let Some(path) = picked {
+                        logger::log(format!("Recent: picked {}", path.display()));
                         self.load_file(&path);
                     }
                     if clear_recent {
+                        logger::log("Recent list cleared");
                         self.recent.clear();
                         save_recent_files(&self.recent);
                     }
@@ -1133,6 +1253,7 @@ impl App {
 
                 ui.add_space(4.0);
                 if !self.files.is_empty() && ui.button("Clear all").clicked() {
+                    logger::log(format!("Clear all: {} file(s) removed", self.files.len()));
                     self.files.clear();
                     self.computed_with = None;
                 }
@@ -1147,56 +1268,86 @@ impl App {
                     .spacing([8.0, 6.0])
                     .show(ui, |ui| {
                         ui.label("Bin size (µs)");
-                        ui.add(
+                        let bin = ui.add(
                             egui::Slider::new(&mut self.settings.bin_size_us, 0.1..=10_000.0)
                                 .logarithmic(true),
                         );
+                        if bin.drag_stopped() || bin.lost_focus() {
+                            logger::log(format!("Bin size: {} µs", self.settings.bin_size_us));
+                        }
                         ui.end_row();
 
                         ui.label("Max TOF (µs)");
-                        ui.add(egui::Slider::new(
+                        let max_tof = ui.add(egui::Slider::new(
                             &mut self.settings.max_tof_us,
                             SNS_FRAME_US..=5.0 * SNS_FRAME_US,
                         ));
+                        if max_tof.drag_stopped() || max_tof.lost_focus() {
+                            logger::log(format!("Max TOF: {} µs", self.settings.max_tof_us));
+                        }
                         ui.end_row();
 
                         ui.label("Distance source–monitor (m)");
-                        ui.add(
+                        let distance = ui.add(
                             egui::DragValue::new(&mut self.settings.distance_source_monitor_m)
                                 .speed(0.01)
                                 .range(0.1..=100.0),
                         );
+                        if distance.drag_stopped() || distance.lost_focus() {
+                            logger::log(format!(
+                                "Distance source-monitor: {} m",
+                                self.settings.distance_source_monitor_m
+                            ));
+                        }
                         ui.end_row();
 
                         ui.label("Monitor offset (µs)");
                         ui.vertical(|ui| {
-                            ui.checkbox(&mut self.settings.offset_from_file, "From file")
+                            if ui
+                                .checkbox(&mut self.settings.offset_from_file, "From file")
                                 .on_hover_text(format!(
                                     "Use each file's own beam monitor trigger delay\n\
                                      (DAS log {}) as the offset added to the\n\
                                      recorded event time. Files without that log\n\
                                      fall back to the manual value below.",
                                     nexus::TRIG_DELAY_PV
+                                ))
+                                .changed()
+                            {
+                                logger::log(format!(
+                                    "Monitor offset from file: {}",
+                                    self.settings.offset_from_file
                                 ));
-                            ui.add_enabled(
-                                !self.settings.offset_from_file,
-                                egui::DragValue::new(&mut self.settings.monitor_offset_us)
-                                    .speed(1.0),
-                            )
-                            .on_hover_text(
-                                "Manual offset added to the recorded event time before\n\
-                                 computing TOF and lambda (frame delay, e.g. 11394 µs).\n\
-                                 Untick \"From file\" to edit.",
-                            );
+                            }
+                            let offset = ui
+                                .add_enabled(
+                                    !self.settings.offset_from_file,
+                                    egui::DragValue::new(&mut self.settings.monitor_offset_us)
+                                        .speed(1.0),
+                                )
+                                .on_hover_text(
+                                    "Manual offset added to the recorded event time before\n\
+                                     computing TOF and lambda (frame delay, e.g. 11394 µs).\n\
+                                     Untick \"From file\" to edit.",
+                                );
+                            if offset.drag_stopped() || offset.lost_focus() {
+                                logger::log(format!(
+                                    "Manual monitor offset: {} µs",
+                                    self.settings.monitor_offset_us
+                                ));
+                            }
                         });
                         ui.end_row();
 
                         ui.label("Log counts axis");
-                        ui.checkbox(&mut self.settings.log_y, "");
+                        if ui.checkbox(&mut self.settings.log_y, "").changed() {
+                            logger::log(format!("Log counts axis: {}", self.settings.log_y));
+                        }
                         ui.end_row();
 
                         ui.label("Normalize");
                         ui.vertical(|ui| {
+                            let before = self.settings.normalize;
                             ui.selectable_value(
                                 &mut self.settings.normalize,
                                 Normalization::None,
@@ -1222,6 +1373,13 @@ impl App {
                                  TOF plot shows counts/(s·pulse), lambda plot shows\n\
                                  counts/(MW·s·Å) assuming 59.9 pulses/s at 1.4 MW.",
                             );
+                            if self.settings.normalize != before {
+                                logger::log(format!("Normalize: {}", match self.settings.normalize {
+                                    Normalization::None => "none",
+                                    Normalization::ProtonCharge => "proton charge",
+                                    Normalization::Banktools => "banktools",
+                                }));
+                            }
                         });
                         ui.end_row();
                     });
@@ -1314,7 +1472,8 @@ impl App {
                     });
                 }
                 if let Some(i) = to_remove {
-                    self.files.remove(i);
+                    let removed = self.files.remove(i);
+                    logger::log(format!("Removed {} ({})", removed.data.path.display(), removed.data.monitor_group));
                 }
                 if let Some(path) = to_view {
                     self.open_in_nexus_viewer(&path);
