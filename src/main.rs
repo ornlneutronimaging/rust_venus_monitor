@@ -1018,15 +1018,77 @@ fn counts_plot(
             });
     }
     plot.show(ui, |plot_ui| {
+        // Only the visible x range is drawn at full detail (see `decimate`).
+        let bounds = plot_ui.plot_bounds();
+        let (x_min, x_max) = (bounds.min()[0], bounds.max()[0]);
         for (name, xs, ys) in series {
-            let points: PlotPoints = xs
-                .iter()
-                .zip(ys.iter())
-                .map(|(&x, &y)| [x, if log_y { log_display(y, floor) } else { y }])
-                .collect();
-            plot_ui.line(Line::new(*name, points));
+            let points = decimate(xs, ys, x_min, x_max, |y| {
+                if log_y { log_display(y, floor) } else { y }
+            });
+            plot_ui.line(Line::new(*name, PlotPoints::from(points)));
         }
     });
+}
+
+/// Min/max buckets drawn for the visible x range of a line.
+const VISIBLE_BUCKETS: usize = 2048;
+/// Min/max buckets drawn for each off-screen side of a line (kept so that
+/// auto-bounds / zoom reset still see the full extent of the data).
+const HIDDEN_BUCKETS: usize = 256;
+
+/// Reduce a line to at most a few thousand points for display. A fine bin
+/// size gives ~10^6 points per line, and several such lines overflow the GPU
+/// index buffer (wgpu panics above 256 MB). Each bucket keeps its minimum and
+/// maximum, so peaks and dips survive, and zooming in restores full detail
+/// because the buckets always span the visible x range. `xs` must be sorted.
+fn decimate(
+    xs: &[f64],
+    ys: &[f64],
+    x_min: f64,
+    x_max: f64,
+    map_y: impl Fn(f64) -> f64,
+) -> Vec<[f64; 2]> {
+    let n = xs.len().min(ys.len());
+    let (xs, ys) = (&xs[..n], &ys[..n]);
+    // No usable bounds yet (first frame): treat everything as visible.
+    let (lo, hi) = if x_min.is_finite() && x_max.is_finite() && x_min < x_max {
+        let lo = xs.partition_point(|&x| x < x_min);
+        (lo, xs.partition_point(|&x| x <= x_max).max(lo))
+    } else {
+        (0, n)
+    };
+
+    let mut out = Vec::with_capacity(4 * (VISIBLE_BUCKETS + 2 * HIDDEN_BUCKETS));
+    let mut push = |range: std::ops::Range<usize>, buckets: usize| {
+        if range.len() <= 2 * buckets {
+            out.extend(range.map(|i| [xs[i], map_y(ys[i])]));
+            return;
+        }
+        let size = range.len().div_ceil(buckets);
+        let mut start = range.start;
+        while start < range.end {
+            let end = (start + size).min(range.end);
+            let (mut i_min, mut i_max) = (start, start);
+            for i in start..end {
+                if ys[i] < ys[i_min] {
+                    i_min = i;
+                }
+                if ys[i] > ys[i_max] {
+                    i_max = i;
+                }
+            }
+            let (first, second) = (i_min.min(i_max), i_min.max(i_max));
+            out.push([xs[first], map_y(ys[first])]);
+            if second != first {
+                out.push([xs[second], map_y(ys[second])]);
+            }
+            start = end;
+        }
+    };
+    push(0..lo, HIDDEN_BUCKETS);
+    push(lo..hi, VISIBLE_BUCKETS);
+    push(hi..n, HIDDEN_BUCKETS);
+    out
 }
 
 impl eframe::App for App {
